@@ -1,0 +1,28 @@
+name: Windows EXE erstellen
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Tests
+        run: |
+          python -m pip install pypdf
+          python -m unittest discover -s tests -v
+      - name: Build Windows EXE
+        run: |
+          python -m pip install pyinstaller
+          python -m PyInstaller --clean --noconfirm --onefile --windowed --name pCloud-OCR-Manager app.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pCloud-OCR-Manager-Windows
+          path: dist/pCloud-OCR-Manager.exe
+          retention-days: 30
