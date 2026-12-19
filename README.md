@@ -1,0 +1,1 @@
+# pcloud-ocr-manager
