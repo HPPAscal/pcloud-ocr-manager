@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -40,7 +41,9 @@ def is_under(path, root):
         return False
 
 def check_paths(source, backup):
-    src, dest = Path(source).resolve(), Path(backup).resolve()
+    if not source.strip() or not backup.strip():
+        raise ValueError("Bitte beide Ordner auswählen.")
+    src, dest = Path(source).absolute(), Path(backup).absolute()
     if not src.is_dir():
         raise ValueError("pCloud-Ordner nicht erreichbar.")
     if src == dest or is_under(src, dest) or is_under(dest, src):
@@ -58,6 +61,24 @@ def scan_pdfs(root):
 def signature(path):
     stat = path.stat()
     return f"{stat.st_size}:{stat.st_mtime_ns}"
+
+def local_copy(path, target):
+    for attempt in range(3):
+        try:
+            before = signature(path)
+            with path.open("rb") as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+            if signature(path) != before or target.stat().st_size != int(before.split(":")[0]):
+                raise RuntimeError("Datei während Download geändert")
+            return before
+        except (OSError, RuntimeError):
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 def pdf_status(path):
     """Recognize searchable pages; do not modify signed or encrypted documents."""
@@ -93,24 +114,38 @@ def ocr_command(input_path, output_path):
             "--output-type", "pdf", "-l", "deu+eng", str(input_path), str(output_path)]
 
 def convert(path, root, backup, runner=subprocess.run):
-    """Never overwrite the original before verifying OCR output and saving a backup."""
     with tempfile.TemporaryDirectory(prefix="pcloudocr-") as directory:
+        local = Path(directory) / "input.pdf"
         output = Path(directory) / "result.pdf"
-        command = ocr_command(path, output)
-        result = runner(command, capture_output=True, text=True, timeout=3600)
+        before = local_copy(path, local)
+        if pdf_status(local):
+            raise RuntimeError("Datei nicht mehr zur OCR geeignet")
+        result = runner(ocr_command(local, output), capture_output=True, text=True, timeout=3600)
         if result.returncode:
-            raise RuntimeError((result.stderr or result.stdout or f"OCR-Fehler {result.returncode}")[-700:])
-        if not output.exists() or output.stat().st_size < 100:
-            raise RuntimeError("OCR-Ausgabe unvollständig")
-        if not output.open("rb").read(5) == b"%PDF-":
-            raise RuntimeError("Ungültige OCR-Ausgabe")
+            raise RuntimeError((result.stderr or result.stdout or str(result.returncode))[-700:])
+        if not output.exists():
+            raise RuntimeError("OCR-Ausgabe fehlt")
+        original = PdfReader(str(local), strict=False)
         verified = PdfReader(str(output), strict=False)
-        if not verified.pages:
-            raise RuntimeError("OCR-Ausgabe hat keine Seiten")
-        backup_pdf(path, root, backup)
-        staged = path.with_name("." + path.name + ".ocr-temp")
+        if len(verified.pages) != len(original.pages):
+            raise RuntimeError("Seitenzahl verändert")
+        if not any((p.extract_text() or "").strip() for p in verified.pages):
+            raise RuntimeError("Keine Texterkennung im Ergebnis")
+        dest = backup / path.relative_to(root)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            dest = dest.with_name(uuid.uuid4().hex + ".pdf")
+        shutil.copyfile(local, dest)
+        if digest(dest) != digest(local):
+            raise RuntimeError("Sicherung fehlerhaft")
+        staged = path.with_name(".ocr-" + uuid.uuid4().hex + ".tmp")
         try:
-            shutil.copy2(output, staged)
+            shutil.copyfile(output, staged)
+            if digest(staged) != digest(output):
+                raise RuntimeError("Upload-Prüfung fehlgeschlagen")
+            current = Path(directory) / "current.pdf"
+            if local_copy(path, current) != before or digest(current) != digest(local):
+                raise RuntimeError("Original zwischenzeitlich geändert")
             os.replace(staged, path)
         finally:
             staged.unlink(missing_ok=True)
@@ -124,8 +159,8 @@ class GUI:
         self.stop_event = threading.Event()
         self.worker = None
         self.window = tk.Tk()
-        self.window.title("pCloud OCR Manager 1.0")
-        self.window.geometry("760x555")
+        self.window.title("pCloud OCR Manager 1.1")
+        self.window.geometry("850x650")
         self.source = tk.StringVar(value=self.settings["source"])
         self.backup = tk.StringVar(value=self.settings["backup"])
         self.monitor = tk.BooleanVar(value=self.settings["monitor"])
@@ -151,6 +186,8 @@ class GUI:
         ttk.Button(row, text="Einstellungen speichern", command=self.save).pack(side="left")
         self.info = tk.StringVar(value="Bitte zunächst den Testmodus verwenden.")
         ttk.Label(frame, textvariable=self.info).pack(anchor="w", pady=8)
+        self.progress = ttk.Progressbar(frame, mode="determinate")
+        self.progress.pack(fill="x", pady=5)
         self.log = tk.Text(frame, state="disabled", height=12, font=("Consolas", 9))
         self.log.pack(fill="both", expand=True)
         ttk.Label(frame, text="Die OCR-Programme müssen installiert sein. Details im GitHub-README.", foreground="#666").pack(anchor="w", pady=8)
@@ -186,6 +223,7 @@ class GUI:
         except Exception as exc:
             messagebox.showerror("Fehler", str(exc))
             return
+        self.info.set("Aktiver Modus: " + ("TEST" if self.dry_run.get() else "ECHTE OCR"))
         self.stop_event.clear()
         self.start_button.configure(state="disabled")
         self.worker = threading.Thread(target=self.process, args=(src,dest,self.dry_run.get(),self.monitor.get(),int(self.interval.get())),daemon=True)
@@ -195,20 +233,27 @@ class GUI:
         try:
             while not self.stop_event.is_set():
                 counts = {"gefunden":0,"verarbeitet":0,"übersprungen":0,"fehler":0}
-                for pdf in scan_pdfs(src):
+                files = list(scan_pdfs(src))
+                self.events.put(f"Durchlauf: {'TEST' if dry else 'ECHTE OCR'} – {len(files)} PDFs")
+                for index, pdf in enumerate(files, 1):
+                    self.events.put(("progress", index, len(files)))
                     if self.stop_event.is_set(): break
                     counts["gefunden"] += 1
                     relative = str(pdf.relative_to(src))
                     try:
                         before = signature(pdf)
-                        if self.state.get(relative) == before:
+                        key = str(src) + "|" + relative
+                        if self.state.get(key) == before:
                             counts["übersprungen"] += 1
                             continue
-                        status = pdf_status(pdf)
+                        with tempfile.TemporaryDirectory(prefix="pcloudocr-read-") as directory:
+                            local = Path(directory) / "input.pdf"
+                            local_copy(pdf, local)
+                            status = pdf_status(local)
                         if status:
                             self.events.put(f"Übersprungen ({status}): {relative}")
                             if not dry:
-                                self.state[relative] = before
+                                self.state[key] = before
                                 write_json(STATE,self.state)
                             counts["übersprungen"] += 1
                             continue
@@ -217,7 +262,7 @@ class GUI:
                             counts["übersprungen"] += 1
                             continue
                         convert(pdf,src,dest)
-                        self.state[relative] = signature(pdf)
+                        self.state[key] = signature(pdf)
                         write_json(STATE,self.state)
                         counts["verarbeitet"] += 1
                         self.events.put(f"OCR erfolgreich: {relative}")
@@ -236,7 +281,13 @@ class GUI:
                 if event is None:
                     self.start_button.configure(state="normal")
                     continue
+                if isinstance(event, tuple):
+                    _, index, total = event
+                    self.progress.configure(maximum=max(1,total), value=index)
+                    continue
                 self.info.set(event)
+                with (HOME / "ocr.log").open("a", encoding="utf-8") as log:
+                    log.write(time.strftime("%Y-%m-%d %H:%M:%S ") + event + "\n")
                 self.log.configure(state="normal")
                 self.log.insert("end", event + "\n")
                 self.log.see("end")
@@ -250,7 +301,10 @@ class GUI:
         self.info.set("Stopp angefordert; laufende Datei wird abgeschlossen.")
 
     def close(self):
-        self.stop_event.set()
+        if self.worker and self.worker.is_alive():
+            self.stop()
+            messagebox.showinfo("Bitte warten", "Laufende Datei wird abgeschlossen. Danach erneut schließen.")
+            return
         self.window.destroy()
 
     def run(self):
