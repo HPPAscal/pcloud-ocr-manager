@@ -41,7 +41,7 @@ def is_under(path, root):
         return False
 
 def check_paths(source, backup):
-    if not source.strip() or not backup.strip():
+    if not str(source).strip() or not str(backup).strip():
         raise ValueError("Bitte beide Ordner auswählen.")
     src, dest = Path(source).absolute(), Path(backup).absolute()
     if not src.is_dir():
@@ -159,7 +159,7 @@ class GUI:
         self.stop_event = threading.Event()
         self.worker = None
         self.window = tk.Tk()
-        self.window.title("pCloud OCR Manager 1.1")
+        self.window.title("pCloud OCR Manager 1.1.1")
         self.window.geometry("850x650")
         self.source = tk.StringVar(value=self.settings["source"])
         self.backup = tk.StringVar(value=self.settings["backup"])
